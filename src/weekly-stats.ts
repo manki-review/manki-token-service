@@ -1,5 +1,5 @@
 import type { Env } from './env';
-import { getInstallation } from './github';
+import { getInstallation, githubApi, mintRepositoryToken } from './github';
 import { failure, log } from './log';
 import { verifyWorkflowRequest } from './oidc';
 
@@ -35,11 +35,12 @@ export async function handleWeeklyStats(request: Request, env: Env): Promise<Res
 
   try {
     const [owner, repo] = target.split('/');
-    if (!await getInstallation(env, owner, repo)) return refuse('App not installed on the target repository');
-    // Check the public repository by its pinned id, without minting a token for the job.
-    const response = await fetch(`https://api.github.com/repositories/${id}`, {
-      headers: { 'User-Agent': 'manki-token-service' }, redirect: 'manual',
-    });
+    const installation = await getInstallation(env, owner, repo);
+    if (!installation) return refuse('App not installed on the target repository');
+    // GitHub limits requests without a token per IP address, and Workers share theirs. The job never gets this token.
+    const mint = await mintRepositoryToken(env, installation.id, Number(id), { metadata: 'read' }, { purpose: 'weekly_stats', repository: target });
+    if (!mint.ok) throw new Error(`the token mint failed with ${mint.status}`);
+    const response = await githubApi(mint.token, `/repositories/${id}`);
     if (!response.ok) throw new Error(`repository lookup failed with ${response.status}`);
     const metadata = await response.json() as { full_name?: string; visibility?: string };
     if (metadata.full_name !== target || metadata.visibility !== 'public') return refuse('Expected a public weekly statistics target');

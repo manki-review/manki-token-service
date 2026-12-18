@@ -313,6 +313,7 @@ describe('/weekly-stats', () => {
   it('reads only the selected PRs and the weekly counts of each public target, including a replaced row', async () => {
     const requests = stubGitHub({ api: {
       [`GET /repos/${service}/installation`]: { body: { id: 123 } },
+      'POST /app/installations/123/access_tokens': { body: { token: 'ghs_service', expires_at: '2026-11-05T13:00:00Z', permissions: { metadata: 'read' } } },
       'GET /repositories/1202459902': { body: { full_name: service, visibility: 'public' } },
       'GET /repositories/1190216666': { body: { full_name: reporter, visibility: 'public' } },
     } });
@@ -322,15 +323,21 @@ describe('/weekly-stats', () => {
       expect(response.status).toBe(200);
     }
     expect((await call('write', { repo: 'token-service', entry: FACT }, options)).status).toBe(200);
+    const stats = (await call('stats', { repo: 'token-service' }, options)).body;
+    requests.length = 0;
     const result = await report();
     expect(result.status).toBe(200);
-    expect(await result.json()).toEqual({
-      rows: [{ pr: 7, rounds: 3 }],
-      stats: (await call('stats', { repo: 'token-service' }, options)).body,
-    });
+    // The exact reply also shows that the job gets no token.
+    expect(await result.json()).toEqual({ rows: [{ pr: 7, rounds: 3 }], stats });
+    const mints = requests.filter((request) => request.url.endsWith('/access_tokens'));
+    expect(await Promise.all(mints.map((request) => request.json()))).toEqual([{ permissions: { metadata: 'read' }, repository_ids: [1202459902] }]);
+    const lookups = requests.filter((request) => request.url.endsWith('/repositories/1202459902'));
+    expect(lookups.map((request) => request.headers.get('Authorization'))).toEqual(['Bearer ghs_service']);
+    expect(logged(log, 'token_minted').filter((line) => line.purpose === 'weekly_stats')).toMatchObject([
+      { repository: service, repository_id: 1202459902, installation_id: 123, permissions: { metadata: 'read' } },
+    ]);
     const own = await report({ target: reporter }, { event_name: 'workflow_dispatch' });
     expect(await own.json()).toMatchObject({ rows: [], stats: { fix_rate_rows: 0 } });
-    expect(requests.some(request => request.url.endsWith('/access_tokens'))).toBe(false);
   });
 
   it('refuses other callers and targets and grants no access to the memory endpoints', async () => {
@@ -346,8 +353,10 @@ describe('/weekly-stats', () => {
     }
     stubGitHub({ repository: { body: { full_name: reporter, visibility: 'private' } } });
     expect((await report({ target: reporter })).status).toBe(403);
-    stubGitHub({ repository: { status: 503 } });
-    expect((await report({ target: reporter })).status).toBe(500);
+    for (const failing of [{ repository: { status: 503 } }, { accessToken: { status: 503 } }]) {
+      stubGitHub(failing);
+      expect((await report({ target: reporter })).status).toBe(500);
+    }
     stubGitHub({ repository: { body: { full_name: reporter, visibility: 'public' } } });
     await call('fix-rate/append', { pr: 7, row: { pr: 9 } }, { claims: { repository_id: claims.repository_id } });
     expect((await report({ target: reporter })).status).toBe(500);
